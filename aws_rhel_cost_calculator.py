@@ -24,6 +24,8 @@ from decimal import Decimal
 import gc
 import sys
 
+RHEL_TAG_KEY = 'com_redhat_rhel'
+
 try:
     import psutil
     HAS_PSUTIL = True
@@ -90,7 +92,7 @@ def process_large_csv_chunked(csv_file, chunk_size=50000):
         'lineItem/ResourceId',
         'lineItem/UsageAmount',
         'product/vcpu',
-        'resourceTags/user:com_redhat_rhel'
+        f'resourceTags/user:{RHEL_TAG_KEY}'
     ]
 
     valid_line_item_types = {'Usage', 'SavingsPlanCoveredUsage', 'DiscountedUsage'}
@@ -116,8 +118,8 @@ def process_large_csv_chunked(csv_file, chunk_size=50000):
                 (chunk['product/vcpu'] != '') &
                 (chunk['lineItem/ResourceId'].notna()) &
                 (chunk['lineItem/ResourceId'] != '') &
-                (chunk['resourceTags/user:com_redhat_rhel'].notna()) &
-                (chunk['resourceTags/user:com_redhat_rhel'] != '')
+                (chunk[f'resourceTags/user:{RHEL_TAG_KEY}'].notna()) &
+                (chunk[f'resourceTags/user:{RHEL_TAG_KEY}'] != '')
             ].copy()
 
             if filtered_chunk.empty:
@@ -276,7 +278,7 @@ def process_csv_files_large(csv_files, total_cost_override=None, chunk_size=5000
         df_data.append({
             'Instance_ID': instance_id,
             'Total_Usage_Hours': data['usage_hours'],
-            'vCPU_Count': data['vcpu_count'],
+            'vCPU_Count_Weighted': data['vcpu_count'],
             'Line_Item_Types': ', '.join(sorted(data['line_item_types'])),
             'Start_Date': data['min_start_time'].strftime('%Y-%m-%d %H:%M:%S') if data['min_start_time'] else 'N/A',
             'End_Date': data['max_end_time'].strftime('%Y-%m-%d %H:%M:%S') if data['max_end_time'] else 'N/A',
@@ -286,7 +288,7 @@ def process_csv_files_large(csv_files, total_cost_override=None, chunk_size=5000
     results_df = pd.DataFrame(df_data).set_index('Instance_ID')
 
     # Calculate compute usage and percentages
-    results_df['Compute_Hours'] = results_df['Total_Usage_Hours'] * results_df['vCPU_Count']
+    results_df['Compute_Hours'] = results_df['Total_Usage_Hours'] * results_df['vCPU_Count_Weighted']
     total_compute_hours = results_df['Compute_Hours'].sum()
     results_df['Compute_Usage_Percentage'] = (results_df['Compute_Hours'] / total_compute_hours * 100)
 
@@ -296,7 +298,7 @@ def process_csv_files_large(csv_files, total_cost_override=None, chunk_size=5000
         cost_method = f"Total cost ${total_cost_override:,.2f} distributed"
     else:
         rate = 0.008
-        results_df['Cost_USD'] = (results_df['Total_Usage_Hours'] * results_df['vCPU_Count'] * rate)
+        results_df['Cost_USD'] = (results_df['Total_Usage_Hours'] * results_df['vCPU_Count_Weighted'] * rate)
         cost_method = f"Rate-based at ${rate}/hr/vCPU"
 
     # Display results
@@ -373,7 +375,7 @@ Examples:
     if not results.empty:
         # Display summary
         print(f"\nTop 10 instances by cost:")
-        display_cols = ['Total_Usage_Hours', 'vCPU_Count', 'Compute_Usage_Percentage', 'Cost_USD']
+        display_cols = ['Total_Usage_Hours', 'vCPU_Count_Weighted', 'Compute_Usage_Percentage', 'Cost_USD']
         print(results[display_cols].head(10).to_string(float_format=lambda x: f'{x:,.2f}'))
 
         # Export results
