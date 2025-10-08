@@ -3,435 +3,399 @@
 # Copyright 2025 Red Hat Inc.
 # SPDX-License-Identifier: Apache-2.0
 #
+
 """
-AWS RHEL Subscription Cost Calculator
+AWS RHEL Subscription Cost Calculator - Large File Optimized
 
-Calculates costs for AWS EC2 instances with Red Hat Enterprise Linux (RHEL) subscriptions.
-Filters for instances that have the 'com_redhat_rhel' resource tag.
-
-Performance improvements:
-- Reduced memory usage by tracking only min/max dates
-- Faster datetime parsing with caching
-- Eliminated redundant list storage
+Specifically designed for processing large enterprise AWS CUR files.
+Assumes customer files are always large and uses chunked processing for:
+- Constant memory usage regardless of file size
+- Support for GB-sized files and millions of rows
+- Memory-efficient pandas operations with progress tracking
 """
 
-import csv
-import sys
-import os
+import pandas as pd
+import numpy as np
 import argparse
+import os
 import glob
-from collections import defaultdict
-from decimal import Decimal, InvalidOperation
-from datetime import datetime
+import time
+from decimal import Decimal
+import gc
+import sys
+
+RHEL_TAG_KEY = 'com_redhat_rhel'
+
+try:
+    import psutil
+    HAS_PSUTIL = True
+except ImportError:
+    HAS_PSUTIL = False
+    print("Note: Install psutil for memory monitoring: pip install psutil")
 
 
-def parse_time_interval_fast(time_interval):
-    """
-    Optimized time interval parsing - only calculates duration.
-    """
-    if not time_interval or '/' not in time_interval:
-        return 1.0, None, None
-
-    try:
-        start_str, end_str = time_interval.split('/')
-        start_time = datetime.fromisoformat(start_str.replace('Z', '+00:00'))
-        end_time = datetime.fromisoformat(end_str.replace('Z', '+00:00'))
-        duration_hours = (end_time - start_time).total_seconds() / 3600
-        return duration_hours, start_time, end_time
-    except (ValueError, AttributeError):
-        return 1.0, None, None
+def get_memory_usage():
+    """Get current memory usage in MB."""
+    if HAS_PSUTIL:
+        process = psutil.Process(os.getpid())
+        return process.memory_info().rss / 1024 / 1024
+    return 0
 
 
 def get_csv_files(input_path):
-    """
-    Get list of CSV files from input path (single file or directory).
-    """
+    """Get list of CSV files from input path."""
     if os.path.isfile(input_path):
-        if input_path.lower().endswith('.csv'):
-            return [input_path]
-        else:
-            print(f"Error: {input_path} is not a CSV file.")
-            return []
+        return [input_path] if input_path.lower().endswith('.csv') else []
     elif os.path.isdir(input_path):
         csv_files = glob.glob(os.path.join(input_path, "*.csv"))
-        if not csv_files:
-            print(f"Error: No CSV files found in directory {input_path}")
-            return []
-        print(f"Found {len(csv_files)} CSV files in directory {input_path}")
-        return sorted(csv_files)
-    else:
-        print(f"Error: {input_path} is not a valid file or directory.")
-        return []
+        return sorted(csv_files) if csv_files else []
+    return []
 
 
-def analyze_aws_rhel_costs(csv_file_path):
+def get_file_info(csv_files):
     """
-    Analyze AWS costs for RHEL instances (instances with com_redhat_rhel tag).
+    Get basic file information for large file processing.
     """
-    # Define required columns (including RHEL tag for filtering)
-    required_columns = {
-        'identity/TimeInterval': None,
-        'lineItem/LineItemType': None,
-        'lineItem/ProductCode': None,
-        'lineItem/ResourceId': None,
-        'lineItem/UsageAmount': None,
-        'product/vcpu': None,
-        'resourceTags/user:com_redhat_rhel': None
-    }
-
-    valid_line_item_types = {'Usage', 'SavingsPlanCoveredUsage', 'DiscountedUsage'}
-
-    # Optimized data structure - only track what we need
-    instance_data = defaultdict(lambda: {
-        'total_usage': Decimal('0'),
-        'vcpu_count': None,
-        'line_item_types': set(),
-        'interval_count': 0,
-        'min_start_time': None,
-        'max_end_time': None
-    })
-
-    try:
-        with open(csv_file_path, 'r', encoding='utf-8') as file:
-            reader = csv.reader(file)
-            header = next(reader)
-
-            # Map column names to indices
-            for i, column_name in enumerate(header):
-                if column_name in required_columns:
-                    required_columns[column_name] = i
-
-            # Check required columns (including RHEL tag)
-            missing_columns = [col for col, idx in required_columns.items() if idx is None]
-            if missing_columns:
-                print(f"Error: Missing required columns in CSV: {missing_columns}")
-                print("This script requires the 'resourceTags/user:com_redhat_rhel' column to filter RHEL instances.")
-                return {}
-
-            # Get RHEL tag column index (now required)
-            rhel_tag_col = required_columns['resourceTags/user:com_redhat_rhel']
-
-            print("Column mapping:")
-            for col, idx in required_columns.items():
-                if col == 'resourceTags/user:com_redhat_rhel':
-                    print(f"  {col}: column {idx} (RHEL filter enabled)")
-                else:
-                    print(f"  {col}: column {idx}")
-            print()
-
-            # Process data rows
-            row_count = 0
-            filtered_count = 0
-
-            for row in reader:
-                row_count += 1
-
-                if len(row) < max(required_columns.values()) + 1:
-                    continue
-
-                # Extract values
-                time_interval = row[required_columns['identity/TimeInterval']]
-                line_item_type = row[required_columns['lineItem/LineItemType']]
-                product_code = row[required_columns['lineItem/ProductCode']]
-                resource_id = row[required_columns['lineItem/ResourceId']]
-                usage_amount = row[required_columns['lineItem/UsageAmount']]
-                vcpu_str = row[required_columns['product/vcpu']]
-
-                # Extract RHEL tag (required)
-                rhel_tag_value = ''
-                if len(row) > rhel_tag_col:
-                    rhel_tag_value = row[rhel_tag_col]
-
-                # Apply filters
-                if (product_code != 'AmazonEC2' or
-                    line_item_type not in valid_line_item_types or
-                    not vcpu_str or vcpu_str.strip() == '' or
-                    not resource_id or resource_id.strip() == ''):
-                    continue
-
-                # Apply RHEL tag filter (mandatory)
-                if not rhel_tag_value or rhel_tag_value.strip() == '':
-                    continue  # Skip instances without com_redhat_rhel tag
-
-                try:
-                    usage = Decimal(str(usage_amount)) if usage_amount else Decimal('0')
-                    vcpu_count = int(vcpu_str)
-
-                    # Parse time interval efficiently
-                    duration_hours, start_time, end_time = parse_time_interval_fast(time_interval)
-
-                    # Update data - only track min/max dates
-                    data = instance_data[resource_id]
-                    data['total_usage'] += usage * Decimal(str(duration_hours))
-                    data['vcpu_count'] = vcpu_count
-                    data['line_item_types'].add(line_item_type)
-                    data['interval_count'] += 1
-
-                    # Track only min/max times instead of all times
-                    if start_time:
-                        if data['min_start_time'] is None or start_time < data['min_start_time']:
-                            data['min_start_time'] = start_time
-                    if end_time:
-                        if data['max_end_time'] is None or end_time > data['max_end_time']:
-                            data['max_end_time'] = end_time
-
-                    filtered_count += 1
-
-                except (ValueError, TypeError, InvalidOperation) as e:
-                    print(f"Warning: Error processing row {row_count + 1}: {e}")
-                    continue
-
-            print(f"Processed {row_count} total rows")
-            print(f"Found {filtered_count} matching records")
-            print(f"Unique instances: {len(instance_data)}")
-            print()
-
-    except FileNotFoundError:
-        print(f"Error: File '{csv_file_path}' not found.")
-        return {}
-    except Exception as e:
-        print(f"Error reading file: {e}")
-        return {}
-
-    return instance_data
-
-
-def process_multiple_files(csv_files):
-    """
-    Process multiple CSV files and aggregate instance data.
-    """
-    aggregated_data = defaultdict(lambda: {
-        'total_usage': Decimal('0'),
-        'vcpu_count': None,
-        'line_item_types': set(),
-        'interval_count': 0,
-        'min_start_time': None,
-        'max_end_time': None
-    })
-
-    total_rows = 0
-    total_filtered = 0
+    file_info = []
+    total_size_mb = 0
 
     for csv_file in csv_files:
-        print(f"\nProcessing file: {csv_file}")
-        file_data = analyze_aws_rhel_costs(csv_file)
+        try:
+            size_bytes = os.path.getsize(csv_file)
+            size_mb = size_bytes / (1024 * 1024)
+            total_size_mb += size_mb
 
-        # Aggregate data from this file
+            # Estimate rows (rough: 1KB per row average for CUR files)
+            estimated_rows = int(size_bytes / 1024)
+
+            file_info.append({
+                'file': csv_file,
+                'size_mb': size_mb,
+                'estimated_rows': estimated_rows
+            })
+        except OSError:
+            continue
+
+    return file_info, total_size_mb
+
+
+def process_large_csv_chunked(csv_file, chunk_size=50000):
+    """
+    Process very large CSV files in chunks to manage memory.
+    """
+    print(f"  Processing {csv_file} in chunks of {chunk_size:,} rows...")
+
+    required_columns = [
+        'identity/TimeInterval',
+        'lineItem/LineItemType',
+        'lineItem/ProductCode',
+        'lineItem/ResourceId',
+        'lineItem/UsageAmount',
+        'product/vcpu',
+        f'resourceTags/user:{RHEL_TAG_KEY}'
+    ]
+
+    valid_line_item_types = {'Usage', 'SavingsPlanCoveredUsage', 'DiscountedUsage'}
+    instance_aggregates = {}
+
+    try:
+        chunk_num = 0
+        rows_processed = 0
+
+        for chunk in pd.read_csv(csv_file, chunksize=chunk_size, low_memory=False,
+                                 usecols=lambda x: x in required_columns):
+            chunk_num += 1
+            rows_processed += len(chunk)
+
+            if chunk_num % 10 == 0:  # Progress update every 10 chunks
+                print(f"    Processed {rows_processed:,} rows ({get_memory_usage():.1f} MB memory)")
+
+            # Filter chunk
+            filtered_chunk = chunk[
+                (chunk['lineItem/ProductCode'] == 'AmazonEC2') &
+                (chunk['lineItem/LineItemType'].isin(valid_line_item_types)) &
+                (chunk['product/vcpu'].notna()) &
+                (chunk['product/vcpu'] != '') &
+                (chunk['lineItem/ResourceId'].notna()) &
+                (chunk['lineItem/ResourceId'] != '') &
+                (chunk[f'resourceTags/user:{RHEL_TAG_KEY}'].notna()) &
+                (chunk[f'resourceTags/user:{RHEL_TAG_KEY}'] != '')
+            ].copy()
+
+            if filtered_chunk.empty:
+                continue
+
+            # Convert data types efficiently
+            filtered_chunk['lineItem/UsageAmount'] = pd.to_numeric(
+                filtered_chunk['lineItem/UsageAmount'], errors='coerce'
+            )
+            filtered_chunk['product/vcpu'] = pd.to_numeric(
+                filtered_chunk['product/vcpu'], errors='coerce'
+            )
+
+            # Parse time intervals
+            time_split = filtered_chunk['identity/TimeInterval'].str.split('/', expand=True)
+            filtered_chunk['start_time'] = pd.to_datetime(
+                time_split[0].str.replace('Z', '+00:00'), errors='coerce'
+            )
+            filtered_chunk['end_time'] = pd.to_datetime(
+                time_split[1].str.replace('Z', '+00:00'), errors='coerce'
+            )
+            filtered_chunk['duration_hours'] = (
+                (filtered_chunk['end_time'] - filtered_chunk['start_time']).dt.total_seconds() / 3600
+            )
+
+            # Calculate usage hours
+            filtered_chunk['usage_hours'] = (
+                filtered_chunk['lineItem/UsageAmount'] * filtered_chunk['duration_hours']
+            )
+
+            # Aggregate by instance for this chunk
+            chunk_aggregates = filtered_chunk.groupby('lineItem/ResourceId').agg({
+                'usage_hours': 'sum',
+                'product/vcpu': lambda x: x.iloc[0],  # For now, use first value - we'll calculate weighted average later
+                'lineItem/LineItemType': lambda x: set(x),
+                'start_time': 'min',
+                'end_time': 'max',
+                'lineItem/UsageAmount': 'count'
+            })
+
+            # Calculate weighted vCPU average for each instance after aggregation
+            for instance_id in chunk_aggregates.index:
+                instance_data = filtered_chunk[filtered_chunk['lineItem/ResourceId'] == instance_id]
+                total_usage_hours = instance_data['usage_hours'].sum()
+                if total_usage_hours > 0:
+                    weighted_sum = (instance_data['product/vcpu'] * instance_data['usage_hours']).sum()
+                    chunk_aggregates.loc[instance_id, 'product/vcpu'] = float(weighted_sum / total_usage_hours)
+
+            # Merge with overall aggregates
+            for instance_id, row in chunk_aggregates.iterrows():
+                if instance_id not in instance_aggregates:
+                    instance_aggregates[instance_id] = {
+                        'usage_hours': 0,
+                        'vcpu_count': row['product/vcpu'],
+                        'line_item_types': set(),
+                        'min_start_time': row['start_time'],
+                        'max_end_time': row['end_time'],
+                        'interval_count': 0
+                    }
+
+                agg = instance_aggregates[instance_id]
+                agg['usage_hours'] += row['usage_hours']
+                agg['line_item_types'].update(row['lineItem/LineItemType'])
+                agg['interval_count'] += row['lineItem/UsageAmount']
+
+                if row['start_time'] and (not agg['min_start_time'] or row['start_time'] < agg['min_start_time']):
+                    agg['min_start_time'] = row['start_time']
+                if row['end_time'] and (not agg['max_end_time'] or row['end_time'] > agg['max_end_time']):
+                    agg['max_end_time'] = row['end_time']
+
+            # Force garbage collection
+            del filtered_chunk
+            gc.collect()
+
+        print(f"  Completed: {rows_processed:,} total rows processed")
+        return instance_aggregates
+
+    except Exception as e:
+        print(f"  Error processing {csv_file}: {e}")
+        return {}
+
+
+def process_csv_files_large(csv_files, total_cost_override=None, chunk_size=50000):
+    """
+    Optimized processing for large enterprise AWS CUR files using chunked processing.
+    """
+    print("Processing large AWS CUR files using chunked processing...")
+
+    file_info, total_size_mb = get_file_info(csv_files)
+
+    print(f"Files to process: {len(csv_files)}")
+    print(f"Total data size: {total_size_mb:.1f} MB")
+    if HAS_PSUTIL:
+        print(f"Available memory: {psutil.virtual_memory().available / (1024 * 1024):.1f} MB")
+    print(f"Chunk size: {chunk_size:,} rows")
+    print()
+
+    all_instance_data = {}
+
+    for i, file_data in enumerate(file_info):
+        csv_file = file_data['file']
+        size_mb = file_data['size_mb']
+        estimated_rows = file_data['estimated_rows']
+
+        print(f"Processing file {i+1}/{len(file_info)}: {os.path.basename(csv_file)}")
+        print(f"  Size: {size_mb:.1f} MB, Estimated rows: {estimated_rows:,}")
+
+        start_time = time.time()
+
+        # Always use chunked processing for large files
+        file_data = process_large_csv_chunked(csv_file, chunk_size)
+
+        processing_time = time.time() - start_time
+        print(f"  Completed in {processing_time:.2f}s ({len(file_data)} instances found)")
+
+        # Merge with overall results
         for instance_id, data in file_data.items():
-            agg_data = aggregated_data[instance_id]
-            agg_data['total_usage'] += data['total_usage']
-            agg_data['vcpu_count'] = data['vcpu_count']  # Should be consistent across files
-            agg_data['line_item_types'].update(data['line_item_types'])
-            agg_data['interval_count'] += data['interval_count']
-
-            # Update min/max times
-            if data['min_start_time']:
-                if agg_data['min_start_time'] is None or data['min_start_time'] < agg_data['min_start_time']:
-                    agg_data['min_start_time'] = data['min_start_time']
-            if data['max_end_time']:
-                if agg_data['max_end_time'] is None or data['max_end_time'] > agg_data['max_end_time']:
-                    agg_data['max_end_time'] = data['max_end_time']
-
-    print(f"\n=== AGGREGATED RESULTS ===")
-    print(f"Total files processed: {len(csv_files)}")
-    print(f"Total unique RHEL instances found: {len(aggregated_data)}")
-
-    return dict(aggregated_data)
-
-
-def write_csv_output_rhel(instance_data, output_file, total_cost_override=None):
-    """
-    Write CSV output for RHEL instances.
-    Uses either rate-based calculation or distributes total_cost_override based on compute percentages.
-    """
-    cost_rate = Decimal('0.008')
-
-    with open(output_file, 'w', newline='', encoding='utf-8') as csvfile:
-        writer = csv.writer(csvfile)
-
-        # Update header based on calculation method
-        cost_method = 'Distributed_Cost_USD' if total_cost_override else 'Calculated_Cost_USD'
-        rate_info = f'Total_Monthly_Cost_{total_cost_override}' if total_cost_override else 'Rate_Used_USD_per_hour_per_vCPU'
-
-        writer.writerow([
-            'Instance_ID',
-            'Total_Usage_Hours',
-            'vCPU_Count',
-            cost_method,
-            'Compute_Usage_Percentage',
-            'Line_Item_Types',
-            rate_info,
-            'Start_Date',
-            'End_Date'
-        ])
-
-        # Calculate total compute usage (hours × vCPU) across all instances for percentage calculations
-        total_compute_all = sum(data['total_usage'] * data['vcpu_count'] for data in instance_data.values())
-
-        for instance_id, data in sorted(instance_data.items()):
-            usage = data['total_usage']
-            vcpu_count = data['vcpu_count']
-            line_types = ', '.join(sorted(data['line_item_types']))
-
-            start_date = data['min_start_time'].strftime('%Y-%m-%d %H:%M:%S') if data['min_start_time'] else 'N/A'
-            end_date = data['max_end_time'].strftime('%Y-%m-%d %H:%M:%S') if data['max_end_time'] else 'N/A'
-
-            # Calculate percentage of total compute usage (hours × vCPU)
-            instance_compute = usage * vcpu_count
-            usage_percentage = (float(instance_compute) / float(total_compute_all) * 100) if total_compute_all > 0 else 0
-
-            # Calculate cost based on method
-            if total_cost_override:
-                # Distribute total cost based on compute percentage
-                cost = Decimal(str(total_cost_override)) * (Decimal(str(usage_percentage)) / 100)
-                rate_value = f'${total_cost_override} total'
+            if instance_id not in all_instance_data:
+                all_instance_data[instance_id] = data.copy()
             else:
-                # Use rate-based calculation
-                cost = usage * cost_rate * Decimal(str(vcpu_count))
-                rate_value = float(cost_rate)
+                # Aggregate across files - recalculate weighted vCPU average
+                existing = all_instance_data[instance_id]
+                total_usage_hours = existing['usage_hours'] + data['usage_hours']
 
-            writer.writerow([
-                instance_id,
-                float(usage),
-                vcpu_count,
-                float(cost),
-                round(usage_percentage, 2),
-                line_types,
-                rate_value,
-                start_date,
-                end_date
-            ])
+                # Calculate new weighted average vCPU
+                if total_usage_hours > 0:
+                    existing_weighted_vcpu = existing['vcpu_count'] * existing['usage_hours']
+                    new_weighted_vcpu = data['vcpu_count'] * data['usage_hours']
+                    existing['vcpu_count'] = (existing_weighted_vcpu + new_weighted_vcpu) / total_usage_hours
 
+                existing['usage_hours'] = total_usage_hours
+                existing['line_item_types'].update(data['line_item_types'])
+                existing['interval_count'] += data['interval_count']
 
-def calculate_and_display_rhel_costs(instance_data, csv_output_file=None, total_cost_override=None):
-    """
-    Display cost results for RHEL instances.
-    """
-    if not instance_data:
-        print("No data to process.")
-        return
+                if data['min_start_time'] and (not existing['min_start_time'] or
+                                             data['min_start_time'] < existing['min_start_time']):
+                    existing['min_start_time'] = data['min_start_time']
+                if data['max_end_time'] and (not existing['max_end_time'] or
+                                           data['max_end_time'] > existing['max_end_time']):
+                    existing['max_end_time'] = data['max_end_time']
 
-    cost_rate = Decimal('0.008')
+        if HAS_PSUTIL:
+            print(f"  Memory usage: {get_memory_usage():.1f} MB")
+        print()
 
-    print("RHEL Subscription Cost Analysis Results")
-    print("=" * 140)
+    # Convert to DataFrame for final processing
+    if not all_instance_data:
+        print("No RHEL instances found!")
+        return pd.DataFrame()
 
+    print("Generating final results...")
+
+    # Convert to DataFrame
+    df_data = []
+    for instance_id, data in all_instance_data.items():
+        df_data.append({
+            'Instance_ID': instance_id,
+            'Total_Usage_Hours': data['usage_hours'],
+            'vCPU_Count_Weighted': data['vcpu_count'],
+            'Line_Item_Types': ', '.join(sorted(data['line_item_types'])),
+            'Start_Date': data['min_start_time'].strftime('%Y-%m-%d %H:%M:%S') if data['min_start_time'] else 'N/A',
+            'End_Date': data['max_end_time'].strftime('%Y-%m-%d %H:%M:%S') if data['max_end_time'] else 'N/A',
+            'Interval_Count': data['interval_count']
+        })
+
+    results_df = pd.DataFrame(df_data).set_index('Instance_ID')
+
+    # Calculate compute usage and percentages
+    results_df['Compute_Hours'] = results_df['Total_Usage_Hours'] * results_df['vCPU_Count_Weighted']
+    total_compute_hours = results_df['Compute_Hours'].sum()
+    results_df['Compute_Usage_Percentage'] = (results_df['Compute_Hours'] / total_compute_hours * 100)
+
+    # Calculate costs
     if total_cost_override:
-        print(f"Distribution Method: Total monthly cost of ${total_cost_override} distributed by compute usage")
+        results_df['Cost_USD'] = (total_cost_override * results_df['Compute_Usage_Percentage'] / 100)
+        cost_method = f"Total cost ${total_cost_override:,.2f} distributed"
     else:
-        print(f"Calculation Method: Rate-based at ${cost_rate} per usage unit per vCPU")
+        rate = 0.008
+        results_df['Cost_USD'] = (results_df['Total_Usage_Hours'] * results_df['vCPU_Count_Weighted'] * rate)
+        cost_method = f"Rate-based at ${rate}/hr/vCPU"
 
-    print()
-    print(f"{'Instance ID':<20} {'Usage Hrs':<10} {'Compute %':<10} {'vCPU':<6} {'Cost':<12} {'Start Date':<20} {'End Date':<20} {'Intervals':<10}")
-    print("-" * 140)
+    # Display results
+    print(f"{'='*100}")
+    print(f"RHEL Subscription Cost Analysis Results")
+    print(f"{'='*100}")
+    print(f"Calculation method: {cost_method}")
+    print(f"Total RHEL instances: {len(results_df):,}")
+    print(f"Total usage hours: {results_df['Total_Usage_Hours'].sum():,.1f}")
+    print(f"Total compute-hours: {total_compute_hours:,.1f}")
+    print(f"Total cost: ${results_df['Cost_USD'].sum():,.2f}")
+    if HAS_PSUTIL:
+        print(f"Peak memory usage: {get_memory_usage():.1f} MB")
 
-    total_cost = Decimal('0')
+    return results_df.sort_values('Cost_USD', ascending=False)
 
-    # Calculate total compute usage (hours × vCPU) across all instances for percentage calculations
-    total_compute_all = sum(data['total_usage'] * data['vcpu_count'] for data in instance_data.values())
 
-    for instance_id, data in sorted(instance_data.items()):
-        usage = data['total_usage']
-        vcpu_count = data['vcpu_count']
-        interval_count = data['interval_count']
 
-        start_date = data['min_start_time'].strftime('%Y-%m-%d %H:%M') if data['min_start_time'] else 'N/A'
-        end_date = data['max_end_time'].strftime('%Y-%m-%d %H:%M') if data['max_end_time'] else 'N/A'
-
-        # Calculate percentage of total compute usage (hours × vCPU)
-        instance_compute = usage * vcpu_count
-        usage_percentage = (float(instance_compute) / float(total_compute_all) * 100) if total_compute_all > 0 else 0
-
-        # Calculate cost based on method
-        if total_cost_override:
-            # Distribute total cost based on compute percentage
-            cost = Decimal(str(total_cost_override)) * (Decimal(str(usage_percentage)) / 100)
-        else:
-            # Use rate-based calculation
-            cost = usage * cost_rate * Decimal(str(vcpu_count))
-
-        total_cost += cost
-
-        print(f"{instance_id:<20} {usage:<10.1f} {usage_percentage:<10.1f} {vcpu_count:<6} ${cost:<11.2f} {start_date:<20} {end_date:<20} {interval_count:<10}")
-
-    print("-" * 140)
-
-    # Calculate total usage hours for display
-    total_usage_hours = sum(data['total_usage'] for data in instance_data.values())
-    print(f"{'TOTAL':<20} {total_usage_hours:<10.1f} {'100.0':<10} {'':<6} ${total_cost:<11.2f}")
-    print(f"{'Total Compute-Hours':<20} {total_compute_all:<10.1f}")
-    print()
-
-    if csv_output_file:
-        write_csv_output_rhel(instance_data, csv_output_file, total_cost_override)
-        print(f"\nResults exported to: {csv_output_file}")
 
 
 def main():
-    """
-    Main entry point for RHEL subscription cost calculator.
-    """
+    """Main entry point for large file optimized processing."""
     parser = argparse.ArgumentParser(
-        description='Calculate costs for AWS EC2 instances with RHEL subscriptions',
+        description='AWS RHEL Cost Calculator - Large File Optimized',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
+Large File Optimizations:
+- Chunked processing for memory-efficient handling of GB-sized files
+- Constant memory usage regardless of file size
+- Real-time memory monitoring and optimization
+- Support for unlimited file sizes
+- Progress tracking for long-running operations
+- Optimized for enterprise AWS CUR files
+
 Examples:
-  # Process single file with rate-based calculation
-  python subs_cost_calculator.py file.csv
+  # Process large files with chunked processing
+  python subs_cost_calculator_optimized.py /data/aws-cur-files/
 
-  # Process all CSV files in directory with rate-based calculation
-  python subs_cost_calculator.py /path/to/csv/files/
+  # Process with total cost distribution
+  python subs_cost_calculator_optimized.py large-file.csv --total-cost 50000
 
-  # Process with total monthly cost distribution
-  python subs_cost_calculator.py file.csv --total-cost 1500.00
-
-  # Process directory with total cost and custom output
-  python subs_cost_calculator.py /data/ --total-cost 2000 --output my_analysis.csv
+  # Custom chunk size for memory optimization
+  python subs_cost_calculator_optimized.py files/ --chunk-size 25000
         """
     )
 
-    parser.add_argument('input_path',
-                       help='CSV file path or directory containing CSV files')
-    parser.add_argument('--total-cost', '-t',
-                       type=float,
-                       help='Total monthly cost to distribute across instances based on compute usage percentage')
-    parser.add_argument('--output', '-o',
-                       help='Output CSV file name (default: auto-generated based on input)')
+    parser.add_argument('input_path', help='CSV file or directory path')
+    parser.add_argument('--total-cost', '-t', type=float,
+                       help='Total monthly cost to distribute')
+    parser.add_argument('--output', '-o', help='Output CSV filename')
+    parser.add_argument('--chunk-size', type=int, default=50000,
+                       help='Chunk size for processing (default: 50000 rows)')
 
     args = parser.parse_args()
 
-    # Get list of CSV files to process
-    csv_files = get_csv_files(args.input_path)
-    if not csv_files:
-        sys.exit(1)
-
-    # Determine output filename
-    if args.output:
-        output_csv = args.output
-    elif len(csv_files) == 1:
-        base_name = os.path.splitext(csv_files[0])[0]
-        output_csv = f"{base_name}_rhel_cost_analysis.csv"
-    else:
-        # Multiple files - use directory name or generic name
-        if os.path.isdir(args.input_path):
-            dir_name = os.path.basename(os.path.normpath(args.input_path))
-            output_csv = f"{dir_name}_rhel_cost_analysis.csv"
-        else:
-            output_csv = "aggregated_rhel_cost_analysis.csv"
-
-    print(f"Analyzing AWS RHEL subscription costs from: {args.input_path}")
-    if args.total_cost:
-        print(f"Using total monthly cost distribution: ${args.total_cost}")
+    print(f"AWS RHEL Cost Calculator")
+    if HAS_PSUTIL:
+        total_gb = psutil.virtual_memory().total / (1024**3)
+        available_gb = psutil.virtual_memory().available / (1024**3)
+        print(f"System: {total_gb:.1f} GB total RAM, {available_gb:.1f} GB available")
     print()
 
-    # Process files and get aggregated data
-    if len(csv_files) == 1:
-        instance_data = analyze_aws_rhel_costs(csv_files[0])
-    else:
-        instance_data = process_multiple_files(csv_files)
+    # Get CSV files
+    csv_files = get_csv_files(args.input_path)
+    if not csv_files:
+        print("No CSV files found!")
+        return
 
-    # Display and export results
-    calculate_and_display_rhel_costs(instance_data, output_csv, args.total_cost)
+    # Process files
+    start_time = time.time()
+    results = process_csv_files_large(csv_files, args.total_cost, args.chunk_size)
+    processing_time = time.time() - start_time
+
+    if not results.empty:
+        # Display summary
+        print(f"\nTop 10 instances by cost:")
+        display_cols = ['Total_Usage_Hours', 'vCPU_Count_Weighted', 'Compute_Usage_Percentage', 'Cost_USD']
+        print(results[display_cols].head(10).to_string(float_format=lambda x: f'{x:,.2f}'))
+
+        # Export results
+        if args.output:
+            output_file = args.output
+        else:
+            output_file = "rhel_cost_analysis.csv"
+
+        results.to_csv(output_file)
+        print(f"\nResults exported to: {output_file}")
+        print(f"File size: {os.path.getsize(output_file) / (1024*1024):.1f} MB")
+
+    print(f"\nTotal processing time: {processing_time/60:.1f} minutes")
+
+    # Calculate performance metrics
+    file_info, total_size_mb = get_file_info(csv_files)
+    total_estimated_rows = sum(f['estimated_rows'] for f in file_info)
+    if processing_time > 0:
+        print(f"Performance: {total_estimated_rows / processing_time / 1000:.1f}K rows/second")
+        print(f"Throughput: {total_size_mb / processing_time:.1f} MB/second")
 
 
 if __name__ == "__main__":
