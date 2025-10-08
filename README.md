@@ -6,7 +6,7 @@ A high-performance, memory-optimized utility designed for processing large enter
 
 ### Core Functionality
 - Processes single CSV files or entire directories of AWS CUR data
-- Filters for EC2 instances with Red Hat Enterprise Linux (RHEL) subscriptions using the `com_redhat_rhel` resource tag
+- Filters for EC2 instances with Red Hat Enterprise Linux (RHEL) subscriptions using a configurable resource tag (default: `com_redhat_rhel`)
 - Provides two cost calculation methods:
   - **Rate-based calculation**: Uses a fixed rate per vCPU hour
   - **Cost distribution**: Distributes a total monthly cost based on compute usage percentage
