@@ -119,7 +119,6 @@ AWS CUR CSV files must contain the following required columns:
 - `lineItem/LineItemType`
 - `lineItem/ProductCode`
 - `lineItem/ResourceId`
-- `lineItem/UsageAmount`
 - `product/vcpu`
 - `resourceTags/user:com_redhat_rhel` (for RHEL filtering)
 
