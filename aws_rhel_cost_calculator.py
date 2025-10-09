@@ -90,7 +90,6 @@ def process_large_csv_chunked(csv_file, chunk_size=50000):
         'lineItem/LineItemType',
         'lineItem/ProductCode',
         'lineItem/ResourceId',
-        'lineItem/UsageAmount',
         'product/vcpu',
         f'resourceTags/user:{RHEL_TAG_KEY}'
     ]
@@ -126,9 +125,6 @@ def process_large_csv_chunked(csv_file, chunk_size=50000):
                 continue
 
             # Convert data types efficiently
-            filtered_chunk['lineItem/UsageAmount'] = pd.to_numeric(
-                filtered_chunk['lineItem/UsageAmount'], errors='coerce'
-            )
             filtered_chunk['product/vcpu'] = pd.to_numeric(
                 filtered_chunk['product/vcpu'], errors='coerce'
             )
@@ -145,10 +141,8 @@ def process_large_csv_chunked(csv_file, chunk_size=50000):
                 (filtered_chunk['end_time'] - filtered_chunk['start_time']).dt.total_seconds() / 3600
             )
 
-            # Calculate usage hours
-            filtered_chunk['usage_hours'] = (
-                filtered_chunk['lineItem/UsageAmount'] * filtered_chunk['duration_hours']
-            )
+            # Calculate usage hours (for compute instances, this equals duration_hours)
+            filtered_chunk['usage_hours'] = filtered_chunk['duration_hours']
 
             # Aggregate by instance for this chunk
             chunk_aggregates = filtered_chunk.groupby('lineItem/ResourceId').agg({
@@ -157,7 +151,7 @@ def process_large_csv_chunked(csv_file, chunk_size=50000):
                 'lineItem/LineItemType': lambda x: set(x),
                 'start_time': 'min',
                 'end_time': 'max',
-                'lineItem/UsageAmount': 'count'
+                'lineItem/ResourceId': 'count'  # Count line items for this instance
             })
 
             # Calculate weighted vCPU average for each instance after aggregation
@@ -183,7 +177,7 @@ def process_large_csv_chunked(csv_file, chunk_size=50000):
                 agg = instance_aggregates[instance_id]
                 agg['usage_hours'] += row['usage_hours']
                 agg['line_item_types'].update(row['lineItem/LineItemType'])
-                agg['interval_count'] += row['lineItem/UsageAmount']
+                agg['interval_count'] += row['lineItem/ResourceId']
 
                 if row['start_time'] and (not agg['min_start_time'] or row['start_time'] < agg['min_start_time']):
                     agg['min_start_time'] = row['start_time']
