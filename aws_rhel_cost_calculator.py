@@ -181,7 +181,18 @@ def process_large_csv_chunked(csv_file, chunk_size=50000):
                     }
 
                 agg = instance_aggregates[instance_id]
-                agg['usage_hours'] += row['usage_hours']
+
+                # Calculate new weighted average vCPU when merging chunks
+                old_usage_hours = agg['usage_hours']
+                new_usage_hours = row['usage_hours']
+                total_usage_hours = old_usage_hours + new_usage_hours
+
+                if total_usage_hours > 0:
+                    existing_weighted_vcpu = agg['vcpu_count'] * old_usage_hours
+                    new_weighted_vcpu = row['product/vcpu'] * new_usage_hours
+                    agg['vcpu_count'] = (existing_weighted_vcpu + new_weighted_vcpu) / total_usage_hours
+
+                agg['usage_hours'] = total_usage_hours
                 agg['line_item_types'].update(row['lineItem/LineItemType'])
                 agg['interval_count'] += row['lineItem/UsageAmount']
 
