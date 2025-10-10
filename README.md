@@ -8,8 +8,8 @@ A utility for processing AWS Cost and Usage Report (CUR) CSV files to analyze Re
 - Processes single CSV files or entire directories of AWS CUR data
 - Filters for EC2 instances with Red Hat Enterprise Linux (RHEL) subscriptions using a configurable resource tag (default: `com_redhat_rhel`)
 - Provides two cost calculation methods:
+  - **Cost distribution**: Distributes a total monthly cost based on compute usage percentage **(Recommmend)**
   - **Rate-based calculation**: Uses a fixed rate per vCPU hour
-  - **Cost distribution**: Distributes a total monthly cost based on compute usage percentage
 - Exports detailed results to CSV format
 - Handles multiple files with aggregated reporting
 
