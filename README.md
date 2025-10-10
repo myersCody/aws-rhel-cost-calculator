@@ -1,6 +1,6 @@
 # aws-rhel-cost-calculator
 
-A high-performance, memory-optimized utility designed for processing large enterprise AWS Cost and Usage Report (CUR) CSV files. Filters for RHEL instances and provides detailed cost analysis with two calculation methods (rate-based or total cost distribution). Specifically optimized for GB-sized files and millions of rows using chunked processing.
+A utility for processing AWS Cost and Usage Report (CUR) CSV files to analyze Red Hat Enterprise Linux (RHEL) instance costs. Filters for RHEL instances and provides detailed cost analysis with two calculation methods (rate-based or total cost distribution). Optimized for large files using chunked processing.
 
 ## Features
 
@@ -14,19 +14,22 @@ A high-performance, memory-optimized utility designed for processing large enter
 - Handles multiple files with aggregated reporting
 
 ### Performance & Memory Optimizations
-- **Chunked Processing**: Processes files in configurable chunks (default: 50,000 rows) for constant memory usage
-- **Memory Management**: Automatic garbage collection and memory monitoring
-- **Large File Support**: Designed for GB-sized files and millions of rows
-- **Progress Tracking**: Real-time progress updates during long-running operations
-- **Performance Metrics**: Reports processing speed and throughput statistics
-- **Memory Monitoring**: Optional psutil integration for memory usage tracking
-- **Weighted vCPU Calculation**: Accurate vCPU averaging across usage periods
+- Chunked processing with configurable chunk size (default: 50,000 rows) for constant memory usage
+- Automatic garbage collection and memory monitoring
+- Support for GB-sized files and millions of rows
+- Real-time progress tracking during long-running operations
+- Processing speed and throughput statistics
+- Optional psutil integration for memory usage tracking
+- Weighted vCPU calculation for accurate averaging across usage periods
 
 ## Usage
 
 ### Basic Usage
 
 ```bash
+# Process with total cost distribution (recommended)
+python aws_rhel_cost_calculator.py file.csv --total-cost 1500.00
+
 # Process a single CSV file
 python aws_rhel_cost_calculator.py file.csv
 
