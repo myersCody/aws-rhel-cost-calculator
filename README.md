@@ -13,33 +13,6 @@ A utility for processing AWS Cost and Usage Report (CUR) CSV files to analyze Re
 - Exports detailed results to CSV format
 - Handles multiple files with aggregated reporting
 
-### Performance & Memory Optimizations
-- Chunked processing with configurable chunk size (default: 50,000 rows) for constant memory usage
-- Automatic garbage collection and memory monitoring
-- Support for GB-sized files and millions of rows
-- Real-time progress tracking during long-running operations
-- Processing speed and throughput statistics
-- Optional psutil integration for memory usage tracking
-- Weighted vCPU calculation for accurate averaging across usage periods
-
-## Usage
-
-### Basic Usage
-
-```bash
-# Process with total cost distribution (recommended)
-python aws_rhel_cost_calculator.py file.csv --total-cost 1500.00
-
-# Process a single CSV file
-python aws_rhel_cost_calculator.py file.csv
-
-# Process all CSV files in a directory
-python aws_rhel_cost_calculator.py /path/to/csv/files/
-
-# Process large files with custom chunk size for memory optimization
-python aws_rhel_cost_calculator.py large-file.csv --chunk-size 25000
-```
-
 ### Cost Calculation Methods
 
 #### Recommended: Cost Distribution Method
@@ -152,30 +125,17 @@ The script uses a configurable `RHEL_TAG_KEY` variable (default: `com_redhat_rhe
 
 For detailed information on AWS resource tagging, see the [Red Hat Cost Management Service documentation](https://docs.redhat.com/en/documentation/cost_management_service/1-latest/html-single/managing_cost_data_using_tagging/index#adding-tags-to-an-AWS-resource_configuring-tags-int).
 
+### Performance & Memory Optimizations
+- Chunked processing with configurable chunk size (default: 50,000 rows) for constant memory usage
+- Automatic garbage collection and memory monitoring
+- Support for GB-sized files and millions of rows
+- Real-time progress tracking during long-running operations
+- Processing speed and throughput statistics
+- Optional psutil integration for memory usage tracking
+- Weighted vCPU calculation for accurate averaging across usage periods
+
 #### Performance Recommendations
 - **Small files (< 100MB)**: Default chunk size (50,000 rows)
 - **Medium files (100MB - 1GB)**: Chunk size 25,000-50,000 rows
 - **Large files (> 1GB)**: Chunk size 10,000-25,000 rows
 - **Enterprise files (> 5GB)**: Chunk size 5,000-10,000 rows
-
-## Enterprise Features
-
-### Large File Processing
-This version is specifically optimized for enterprise environments with large AWS CUR files:
-- **Memory Efficiency**: Constant memory usage regardless of file size
-- **Scalability**: Handles files with millions of rows and GB of data
-- **Progress Tracking**: Real-time updates during long processing operations
-- **Error Handling**: Robust error handling for corrupted or malformed data
-
-### Performance Monitoring
-- **Memory Usage**: Real-time memory consumption tracking (with psutil)
-- **Processing Speed**: Rows per second and MB per second throughput metrics
-- **System Information**: Available memory and system resource reporting
-- **Processing Time**: Detailed timing information for performance analysis
-
-### Data Accuracy
-- **Weighted vCPU Calculation**: Accurate vCPU averaging across varying usage periods
-- **Multi-file Aggregation**: Proper aggregation when processing multiple files
-- **Data Validation**: Interval counting and data integrity checks
-- **Precision**: Decimal precision for financial calculations
-
